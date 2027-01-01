@@ -8,10 +8,20 @@ import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.res.Configuration
 import android.net.Uri
 import android.net.http.SslError
 import android.os.*
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 import android.view.KeyEvent
 import android.view.inputmethod.EditorInfo
 import android.webkit.*
@@ -31,8 +41,11 @@ class MainActivity : Activity() {
     private lateinit var prev: TextView
     private lateinit var next: TextView
     private lateinit var progress: ProgressBar
-    private val blue = Color.parseColor("#1A56DB")
-    private val gray = Color.parseColor("#F1F3F6")
+    private val night by lazy { resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES }
+    private val blue by lazy { Color.parseColor(if (night) "#8AB4F8" else "#1A56DB") }
+    private val gray by lazy { Color.parseColor(if (night) "#2A2D31" else "#F1F3F6") }
+    private var desktop = false
+    private var upload: ValueCallback<Array<Uri>>? = null
 
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
 
@@ -88,7 +101,7 @@ class MainActivity : Activity() {
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             fitsSystemWindows = true
-            setBackgroundColor(Color.WHITE)
+            setBackgroundColor(if (night) Color.parseColor("#121212") else Color.WHITE)
             addView(pill, LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(10), dp(8), dp(10), dp(4)) })
             addView(progress, LinearLayout.LayoutParams(-1, dp(3)))
             addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -100,12 +113,29 @@ class MainActivity : Activity() {
                 progress.progress = p
                 progress.visibility = if (p < 100) View.VISIBLE else View.INVISIBLE
             }
+            override fun onShowFileChooser(v: WebView, cb: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
+                upload?.onReceiveValue(null)
+                upload = cb
+                return try { startActivityForResult(params.createIntent(), 1); true }
+                catch (e: ActivityNotFoundException) { upload = null; false }
+            }
         }
         if (Build.VERSION.SDK_INT >= 33) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(
                 OnBackInvokedDispatcher.PRIORITY_DEFAULT) { back() }
         }
-        web.loadUrl(home)
+        if (state == null || web.restoreState(state) == null) web.loadUrl(home)
+    }
+
+    override fun onSaveInstanceState(out: Bundle) { super.onSaveInstanceState(out); web.saveState(out) }
+
+    @Deprecated("Simple file picker result")
+    override fun onActivityResult(request: Int, result: Int, data: Intent?) {
+        super.onActivityResult(request, result, data)
+        if (request == 1) {
+            upload?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result, data))
+            upload = null
+        }
     }
 
     private fun refresh(url: String) {
@@ -124,6 +154,11 @@ class MainActivity : Activity() {
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             safeBrowsingEnabled = true
             setGeolocationEnabled(false)
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            builtInZoomControls = true
+            displayZoomControls = false
+            if (Build.VERSION.SDK_INT >= 33) isAlgorithmicDarkeningAllowed = true
         }
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, false)
         web.webViewClient = object : WebViewClient() {
@@ -151,14 +186,14 @@ class MainActivity : Activity() {
             if (!url.startsWith("https://")) { toast("Only HTTPS downloads are allowed"); return@setDownloadListener }
             val name = URLUtil.guessFileName(url, disposition, mime)
             AlertDialog.Builder(this).setTitle("Download file?")
-                .setMessage("$name\nfrom ${Uri.parse(url).host}")
+                .setMessage("$name\nfrom ${Uri.parse(url).host}" +
+                    if (name.endsWith(".apk", true)) "\n\n\u26A0 APK file: it can install an app. Continue only if you trust this site." else "")
                 .setPositiveButton("Download") { _, _ ->
                     val req = DownloadManager.Request(Uri.parse(url))
                         .setMimeType(mime)
                         .addRequestHeader("User-Agent", agent)
                         .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                         .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
-                    CookieManager.getInstance().getCookie(url)?.let { req.addRequestHeader("Cookie", it) }
                     getSystemService(DownloadManager::class.java).enqueue(req)
                 }
                 .setNegativeButton("Cancel", null).show()
@@ -179,15 +214,36 @@ class MainActivity : Activity() {
     }
 
     private fun load(key: String): List<Pair<String, String>> {
-        val a = JSONArray(prefs.getString(key, "[]"))
+        val a = JSONArray(prefs.getString(key, null)?.let { decrypt(it) } ?: "[]")
         return (0 until a.length()).map { a.getJSONObject(it).let { o -> o.getString("t") to o.getString("u") } }
     }
 
     private fun save(key: String, list: List<Pair<String, String>>) {
         val a = JSONArray()
         list.forEach { a.put(JSONObject().put("t", it.first).put("u", it.second)) }
-        prefs.edit().putString(key, a.toString()).apply()
+        prefs.edit().putString(key, encrypt(a.toString())).apply()
     }
+
+    private fun secretKey(): SecretKey {
+        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (store.getKey("data", null) as? SecretKey)?.let { return it }
+        val spec = KeyGenParameterSpec.Builder("data", KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build()
+        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply { init(spec) }.generateKey()
+    }
+
+    private fun encrypt(plain: String): String {
+        val c = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, secretKey()) }
+        return Base64.encodeToString(c.iv + c.doFinal(plain.toByteArray()), Base64.NO_WRAP)
+    }
+
+    private fun decrypt(data: String): String? = try {
+        val b = Base64.decode(data, Base64.NO_WRAP)
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.DECRYPT_MODE, secretKey(), GCMParameterSpec(128, b, 0, 12))
+        String(c.doFinal(b, 12, b.size - 12))
+    } catch (e: Exception) { null }
 
     private fun addBookmark() {
         val url = web.url ?: return
@@ -197,13 +253,43 @@ class MainActivity : Activity() {
     }
 
     private fun menu() {
-        AlertDialog.Builder(this).setItems(arrayOf("Bookmarks", "History", "Downloads")) { _, i ->
+        AlertDialog.Builder(this).setItems(arrayOf("Bookmarks", "History", "Downloads", "Share page",
+            if (desktop) "Mobile site" else "Desktop site", "Clear browsing data", "About")) { _, i ->
             when (i) {
                 0 -> showList("bookmarks", "Bookmarks")
                 1 -> showList("history", "History")
-                else -> startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS))
+                2 -> startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS))
+                3 -> startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND)
+                    .setType("text/plain").putExtra(Intent.EXTRA_TEXT, web.url), "Share page"))
+                4 -> toggleDesktop()
+                5 -> clearData()
+                else -> AlertDialog.Builder(this).setTitle("SafeBrowser")
+                    .setMessage("Version 4.1\n\nPowered by HJCX Technologies")
+                    .setPositiveButton("OK", null).show()
             }
         }.show()
+    }
+
+    private fun toggleDesktop() {
+        desktop = !desktop
+        web.settings.userAgentString = if (!desktop) null else
+            WebSettings.getDefaultUserAgent(this).replace(Regex("\\(Linux;[^)]*\\)"), "(X11; Linux x86_64)").replace("Mobile ", "")
+        web.reload()
+    }
+
+    private fun clearData() {
+        AlertDialog.Builder(this).setTitle("Clear browsing data?")
+            .setMessage("History, cookies, cache and site storage will be deleted. You will be signed out of sites. Bookmarks stay.")
+            .setPositiveButton("Clear") { _, _ ->
+                save("history", emptyList())
+                CookieManager.getInstance().removeAllCookies(null)
+                WebStorage.getInstance().deleteAllData()
+                web.clearCache(true)
+                web.clearHistory()
+                refresh(web.url ?: home)
+                toast("Cleared")
+            }
+            .setNegativeButton("Cancel", null).show()
     }
 
     private fun showList(key: String, title: String) {
