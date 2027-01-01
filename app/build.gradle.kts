@@ -6,8 +6,8 @@ android {
         applicationId = "com.haji.safebrowser"
         minSdk = 29
         targetSdk = 36
-        versionCode = 5
-        versionName = "4.1"
+        versionCode = 6
+        versionName = "5.0"
     }
     val ks = System.getenv("KEYSTORE_FILE")
     if (ks != null) signingConfigs.create("release") {
