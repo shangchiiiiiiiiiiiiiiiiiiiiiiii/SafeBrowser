@@ -1,6 +1,13 @@
 package com.haji.safebrowser
 
 import android.app.*
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.text.InputType
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
 import android.content.Intent
 import android.net.Uri
 import android.net.http.SslError
@@ -19,11 +26,37 @@ class MainActivity : Activity() {
     private val prefs by lazy { getSharedPreferences("data", MODE_PRIVATE) }
     private val home = "https://www.google.com"
 
+    private lateinit var lock: TextView
+    private lateinit var star: TextView
+    private lateinit var prev: TextView
+    private lateinit var next: TextView
+    private lateinit var progress: ProgressBar
+    private val blue = Color.parseColor("#1A56DB")
+    private val gray = Color.parseColor("#F1F3F6")
+
+    private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
+
+    private fun icon(label: String, desc: String, onClick: () -> Unit) = TextView(this).apply {
+        text = label
+        contentDescription = desc
+        textSize = 24f
+        gravity = Gravity.CENTER
+        setTextColor(blue)
+        val v = TypedValue()
+        theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, v, true)
+        setBackgroundResource(v.resourceId)
+        setOnClickListener { onClick() }
+    }
+
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        lock = TextView(this).apply { textSize = 14f }
         address = EditText(this).apply {
             hint = "Search or type URL"
+            textSize = 15f
             isSingleLine = true
+            background = null
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             imeOptions = EditorInfo.IME_ACTION_GO
             setSelectAllOnFocus(true)
             setOnEditorActionListener { _, action, event ->
@@ -32,30 +65,54 @@ class MainActivity : Activity() {
                 } else false
             }
         }
+        val pill = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), 0, dp(4), 0)
+            background = GradientDrawable().apply { setColor(gray); cornerRadius = dp(26).toFloat() }
+            addView(lock)
+            addView(address, LinearLayout.LayoutParams(0, dp(48), 1f))
+            addView(icon("⟳", "Reload") { web.reload() }, LinearLayout.LayoutParams(dp(44), dp(44)))
+        }
+        progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            progressTintList = ColorStateList.valueOf(blue)
+        }
         web = WebView(this)
         val bar = LinearLayout(this)
-        fun button(label: String, onClick: () -> Unit) = bar.addView(
-            Button(this).apply { text = label; setOnClickListener { onClick() } },
-            LinearLayout.LayoutParams(0, -2, 1f))
-        button("◀") { if (web.canGoBack()) web.goBack() }
-        button("▶") { if (web.canGoForward()) web.goForward() }
-        button("⟳") { web.reload() }
-        button("☆") { addBookmark() }
-        button("≡") { menu() }
+        fun add(v: TextView): TextView { bar.addView(v, LinearLayout.LayoutParams(0, dp(56), 1f)); return v }
+        prev = add(icon("❮", "Back") { if (web.canGoBack()) web.goBack() })
+        next = add(icon("❯", "Forward") { if (web.canGoForward()) web.goForward() })
+        add(icon("⌂", "Home") { web.loadUrl(home) })
+        star = add(icon("☆", "Add bookmark") { addBookmark() })
+        add(icon("⋮", "Menu") { menu() })
 
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             fitsSystemWindows = true
-            addView(address, LinearLayout.LayoutParams(-1, -2))
+            setBackgroundColor(Color.WHITE)
+            addView(pill, LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(10), dp(8), dp(10), dp(4)) })
+            addView(progress, LinearLayout.LayoutParams(-1, dp(3)))
             addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
             addView(bar, LinearLayout.LayoutParams(-1, -2))
         })
         setupWeb()
+        web.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(v: WebView, p: Int) {
+                progress.progress = p
+                progress.visibility = if (p < 100) View.VISIBLE else View.INVISIBLE
+            }
+        }
         if (Build.VERSION.SDK_INT >= 33) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(
                 OnBackInvokedDispatcher.PRIORITY_DEFAULT) { back() }
         }
         web.loadUrl(home)
+    }
+
+    private fun refresh(url: String) {
+        lock.text = if (url.startsWith("https://")) "🔒" else ""
+        star.text = if (load("bookmarks").any { it.second == url }) "★" else "☆"
+        prev.alpha = if (web.canGoBack()) 1f else 0.3f
+        next.alpha = if (web.canGoForward()) 1f else 0.3f
     }
 
     private fun setupWeb() {
@@ -82,6 +139,7 @@ class MainActivity : Activity() {
             }
             override fun doUpdateVisitedHistory(v: WebView, url: String, reload: Boolean) {
                 address.setText(url)
+                refresh(url)
             }
             override fun onPageFinished(v: WebView, url: String) {
                 val list = load("history")
@@ -134,6 +192,7 @@ class MainActivity : Activity() {
     private fun addBookmark() {
         val url = web.url ?: return
         save("bookmarks", listOf((web.title ?: url) to url) + load("bookmarks").filter { it.second != url })
+        refresh(url)
         toast("Bookmarked")
     }
 
@@ -151,7 +210,7 @@ class MainActivity : Activity() {
         val list = load(key)
         AlertDialog.Builder(this).setTitle(title)
             .setItems(list.map { "${it.first}\n${it.second}" }.toTypedArray()) { _, i -> open(list[i].second) }
-            .setNeutralButton("Clear all") { _, _ -> save(key, emptyList()) }
+            .setNeutralButton("Clear all") { _, _ -> save(key, emptyList()); web.url?.let { refresh(it) } }
             .setNegativeButton("Close", null).show()
     }
 
